@@ -1,0 +1,100 @@
+# Example MTP Configuration
+# This is an example configuration file showing how to enable Multi-Token Prediction (MTP)
+
+# Model configuration with MTP enabled
+model:
+  # Standard model parameters
+  d_model: 768
+  n_heads: 12
+  n_layers: 12
+  mlp_ratio: 4
+  vocab_size: 50257
+  max_sequence_length: 2048
+  
+  # Activation and normalization
+  activation_type: swiglu
+  layer_norm_type: default
+  
+  # Attention settings
+  flash_attention: true
+  attention_dropout: 0.0
+  residual_dropout: 0.0
+  embedding_dropout: 0.0
+  
+  # Weight tying
+  weight_tying: true
+  
+  # ===== MTP Configuration =====
+  # Enable Multi-Token Prediction with 4 prediction heads
+  mtp_n_predictions: 4
+  
+  # Optional: Custom loss weights for each head (decaying weights)
+  # If not specified, uses equal weights [1.0, 1.0, 1.0, 1.0]
+  mtp_loss_weights: [1.0, 0.5, 0.25, 0.125]
+  
+  # Optional: Use intermediate processing layers between MTP steps
+  # If true, uses a small MLP to combine hidden states and embeddings
+  # If false (default), uses simple addition
+  mtp_use_intermediate_layer: false
+  
+  # Optional: Hidden size for MTP intermediate layers
+  # Only used if mtp_use_intermediate_layer is true
+  # If not specified, uses d_model
+  # mtp_hidden_size: 512
+  # =============================
+
+# Training configuration
+optimizer:
+  name: adamw
+  learning_rate: 3.0e-4
+  weight_decay: 0.1
+  betas: [0.9, 0.95]
+
+scheduler:
+  name: cosine_with_warmup
+  t_warmup: 2000
+  alpha_f: 0.1
+
+data:
+  paths: 
+    - /path/to/your/data.npy
+  pad_direction: right
+  num_workers: 4
+  pin_memory: true
+  prefetch_factor: 4
+  persistent_workers: true
+  timeout: 0
+
+# Batch size configuration
+global_train_batch_size: 512
+device_train_microbatch_size: 8
+
+# Training duration
+max_duration: 100000  # steps
+
+# Checkpointing
+save_interval: 1000
+save_num_checkpoints_to_keep: 5
+
+# Evaluation
+eval_interval: 1000
+
+# Precision
+precision: amp_bf16
+
+# Distributed training
+distributed_strategy: fsdp
+fsdp:
+  wrapping_strategy: by_block
+  precision: mixed
+
+# Logging
+wandb:
+  project: olmo-mtp
+  name: mtp-4heads-example
+  
+# Notes:
+# 1. To disable MTP and use standard NTP, set mtp_n_predictions: 1
+# 2. Larger mtp_n_predictions values increase memory usage
+# 3. MTP is fully compatible with existing training scripts
+# 4. For best results, start with mtp_n_predictions: 4

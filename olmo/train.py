@@ -165,6 +165,95 @@ def cross_entropy_loss(
     return loss, z_loss
 
 
+def mtp_loss(
+    mtp_logits_list: List[torch.Tensor],
+    input_ids: torch.Tensor,
+    loss_weights: Optional[List[float]] = None,
+    ignore_index: int = -100,
+    reduction: str = "mean",
+    compute_z_loss: bool = False,
+    z_loss_multiplier: float = 1e-4,
+    loss_fn: Callable = cross_entropy_loss,
+) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """
+    Compute Multi-Token Prediction (MTP) loss for sequential prediction heads.
+    
+    Args:
+        mtp_logits_list: List of logits from each MTP head.
+                        mtp_logits_list[i] has shape (batch, seq_len, vocab_size)
+                        All heads have the same seq_len due to padding alignment.
+        input_ids: Input token IDs of shape (batch, seq_len)
+        loss_weights: Optional weights for each head. If None, uses equal weights.
+        ignore_index: Index to ignore in loss computation
+        reduction: Loss reduction mode ('mean', 'sum', or 'none')
+        compute_z_loss: Whether to compute auxiliary z-loss
+        z_loss_multiplier: Multiplier for z-loss
+        loss_fn: Loss function to use (cross_entropy_loss or fused_loss_fn)
+    
+    Returns:
+        Tuple of (total_loss, total_z_loss)
+    """
+    n_heads = len(mtp_logits_list)
+    
+    # Default to equal weights if not specified
+    if loss_weights is None:
+        loss_weights = [1.0] * n_heads
+    elif len(loss_weights) != n_heads:
+        raise ValueError(f"loss_weights length ({len(loss_weights)}) must match number of MTP heads ({n_heads})")
+    
+    # Normalize weights
+    weight_sum = sum(loss_weights)
+    normalized_weights = [w / weight_sum for w in loss_weights]
+    
+    total_ce_loss = 0.0
+    total_z_loss = 0.0 if compute_z_loss else None
+    
+    for i, (logits_i, weight) in enumerate(zip(mtp_logits_list, normalized_weights)):
+        # Get labels for this head: shift input_ids by (i+1) positions
+        # Head i predicts tokens at positions [i+1, i+2, ..., seq_len]
+        # logits_i shape: [batch, seq_len, vocab_size]
+        # We need labels shifted by (i+1): [batch, seq_len]
+        
+        # Create labels by shifting and padding
+        labels_i = input_ids[:, i+1:]  # Shape: [batch, seq_len-(i+1)]
+        
+        # Pad labels to match logits seq_len
+        batch_size, logits_seq_len, _ = logits_i.shape
+        labels_seq_len = labels_i.size(1)
+        
+        if labels_seq_len < logits_seq_len:
+            # Pad with ignore_index
+            padding_size = logits_seq_len - labels_seq_len
+            padding = torch.full(
+                (batch_size, padding_size),
+                ignore_index,
+                dtype=labels_i.dtype,
+                device=labels_i.device
+            )
+            labels_i = torch.cat([labels_i, padding], dim=1)
+        
+        # Flatten for loss computation
+        logits_flat = logits_i.contiguous().view(-1, logits_i.size(-1))
+        labels_flat = labels_i.contiguous().view(-1)
+        
+        # Compute loss for this head
+        ce_loss_i, z_loss_i = loss_fn(
+            logits_flat,
+            labels_flat,
+            ignore_index=ignore_index,
+            reduction=reduction,
+            compute_z_loss=compute_z_loss,
+            z_loss_multiplier=z_loss_multiplier,
+        )
+        
+        # Accumulate weighted losses
+        total_ce_loss = total_ce_loss + weight * ce_loss_i
+        if compute_z_loss and z_loss_i is not None:
+            total_z_loss = total_z_loss + weight * z_loss_i
+    
+    return total_ce_loss, total_z_loss
+
+
 fused_loss_fn: Optional[Callable]
 
 try:
@@ -745,29 +834,49 @@ class Trainer:
     def model_forward(
         self, batch: Dict[str, Any], loss_reduction: str = "mean", compute_z_loss: bool = False
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], torch.Tensor]:
-        # shape: (batch_size, seq_len, vocab_size)
-        logits = self.dist_model(
+        # Forward pass through model
+        output = self.dist_model(
             input_ids=batch["input_ids"],
             attention_mask=batch.get("attention_mask"),
             attention_bias=batch.get("attention_bias"),
             doc_lens=batch.get("doc_lens"),
             max_doc_lens=batch.get("max_doc_lens"),
-        ).logits
-        logits_for_loss = logits[..., :-1, :].contiguous()
-        # shape: (batch_size * seq_len, vocab_size)
-        logits_for_loss = logits_for_loss.view(-1, logits_for_loss.size(-1))
-        # shape: (batch_size, seq_len)
-        labels = self.get_labels(batch)
-        # shape: (batch_size * seq_len,)
-        labels = labels.view(-1)
-        ce_loss, z_loss = self.loss_fn(
-            logits_for_loss, labels, ignore_index=-100, reduction=loss_reduction, compute_z_loss=compute_z_loss
         )
+        
+        logits = output.logits
+        mtp_logits_list = output.mtp_logits
+        
+        # Check if MTP is enabled
+        if mtp_logits_list is not None and self.model.config.mtp_n_predictions > 1:
+            # Multi-Token Prediction mode
+            ce_loss, z_loss = mtp_loss(
+                mtp_logits_list=mtp_logits_list,
+                input_ids=batch["input_ids"],
+                loss_weights=self.model.config.mtp_loss_weights,
+                ignore_index=-100,
+                reduction=loss_reduction,
+                compute_z_loss=compute_z_loss,
+                loss_fn=self.loss_fn,
+            )
+        else:
+            # Standard NTP mode
+            logits_for_loss = logits[..., :-1, :].contiguous()
+            # shape: (batch_size * seq_len, vocab_size)
+            logits_for_loss = logits_for_loss.view(-1, logits_for_loss.size(-1))
+            # shape: (batch_size, seq_len)
+            labels = self.get_labels(batch)
+            # shape: (batch_size * seq_len,)
+            labels = labels.view(-1)
+            ce_loss, z_loss = self.loss_fn(
+                logits_for_loss, labels, ignore_index=-100, reduction=loss_reduction, compute_z_loss=compute_z_loss
+            )
+        
         if loss_reduction == "none":
             # Reshape (batch_size * seq_len,) -> (batch_size, seq_len)
             ce_loss = ce_loss.view(batch["input_ids"].shape[0], -1)
             if z_loss is not None:
                 z_loss = z_loss.view(batch["input_ids"].shape[0], -1)
+        
         return ce_loss, z_loss, logits
 
     def train_micro_batch(

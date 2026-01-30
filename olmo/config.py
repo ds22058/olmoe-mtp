@@ -513,6 +513,34 @@ class ModelConfig(BaseConfig):
     The capacity factor to use in the MoE block. Only applies if not using dMoE.
     """
 
+    mtp_n_predictions: int = 1
+    """
+    Number of future tokens to predict with Multi-Token Prediction (MTP).
+    Set to 1 for standard next-token prediction (NTP, MTP disabled).
+    Set to >1 to enable sequential MTP with n prediction heads.
+    """
+
+    mtp_loss_weights: Optional[List[float]] = None
+    """
+    Loss weights for each MTP prediction head. If None, uses equal weights.
+    Length must match mtp_n_predictions if specified.
+    Example: [1.0, 0.5, 0.25] for 3 heads with decaying weights.
+    """
+
+    mtp_hidden_size: Optional[int] = None
+    """
+    Hidden size for MTP intermediate layers. If None, uses d_model.
+    Only used when mtp_use_intermediate_layer is True.
+    """
+
+    mtp_use_intermediate_layer: bool = False
+    """
+    Whether to use intermediate processing layers between MTP prediction steps.
+    If True, uses a small MLP (2 layers with GELU) to project concatenated features from 2*d_model to d_model.
+    If False, uses a simple linear projection from 2*d_model to d_model.
+    Note: A projection layer is always used; this option only controls whether it's a single linear layer or an MLP.
+    """
+
     scale_emb_init: bool = False
     """
     If ``True``, embeddings are scaled up by ``sqrt(d_model)`` during initialization.

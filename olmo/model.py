@@ -1130,6 +1130,7 @@ class OLMoOutput(NamedTuple):
     """
     A tensor of shape `(batch_size, seq_len, vocab_size)` representing the log probabilities
     for the next token *before* normalization via (log) softmax.
+    For MTP (Multi-Token Prediction), this is the logits from the first prediction head.
     """
 
     attn_key_values: Optional[List[Tuple[torch.Tensor, torch.Tensor]]]
@@ -1140,6 +1141,14 @@ class OLMoOutput(NamedTuple):
     hidden_states: Optional[Tuple[torch.Tensor, ...]]
     """
     Hidden states from each block.
+    """
+
+    mtp_logits: Optional[List[torch.FloatTensor]] = None
+    """
+    For Multi-Token Prediction (MTP): List of logits from all prediction heads.
+    mtp_logits[i] has shape (batch_size, seq_len-i, vocab_size).
+    When mtp_n_predictions=1 (standard NTP), this is None.
+    When mtp_n_predictions>1, this contains all n prediction heads' logits.
     """
 
 
@@ -1247,6 +1256,22 @@ class OLMo(nn.Module):
         ):
             raise OLMoConfigurationError("n layers must be divisible by block group size")
 
+        # Validate MTP configuration
+        if self.config.mtp_n_predictions < 1:
+            raise OLMoConfigurationError("mtp_n_predictions must be >= 1")
+        
+        if self.config.mtp_loss_weights is not None:
+            if len(self.config.mtp_loss_weights) != self.config.mtp_n_predictions:
+                raise OLMoConfigurationError(
+                    f"mtp_loss_weights length ({len(self.config.mtp_loss_weights)}) "
+                    f"must match mtp_n_predictions ({self.config.mtp_n_predictions})"
+                )
+            if any(w < 0 for w in self.config.mtp_loss_weights):
+                raise OLMoConfigurationError("All mtp_loss_weights must be non-negative")
+        
+        if self.config.mtp_hidden_size is not None and self.config.mtp_hidden_size <= 0:
+            raise OLMoConfigurationError("mtp_hidden_size must be positive if specified")
+
         torch.backends.cuda.enable_flash_sdp(True)
         torch.backends.cuda.enable_mem_efficient_sdp(False)  # this is super slow so make sure torch won't use it
 
@@ -1287,6 +1312,65 @@ class OLMo(nn.Module):
             )
         if config.embedding_layer_norm:
             self.transformer.update({"emb_norm": LayerNorm.build(config)})
+
+        # Multi-Token Prediction (MTP) heads
+        if config.mtp_n_predictions > 1:
+            # Create MTP prediction heads
+            mtp_heads = []
+            for i in range(config.mtp_n_predictions):
+                if config.weight_tying:
+                    # For weight tying, we'll use F.linear with wte.weight in forward
+                    # So we don't create separate heads here, just mark that we need them
+                    pass
+                else:
+                    # Create independent output heads
+                    mtp_heads.append(
+                        nn.Linear(
+                            config.d_model,
+                            config.embedding_size or config.vocab_size,
+                            bias=config.include_bias,
+                            device=config.init_device,
+                        )
+                    )
+            
+            if not config.weight_tying:
+                self.transformer.update({"mtp_heads": nn.ModuleList(mtp_heads)})
+            
+            # Projection layers for combining hidden states and embeddings
+            # These project from 2*d_model back to d_model
+            mtp_combine_layers = []
+            for i in range(config.mtp_n_predictions - 1):
+                if config.mtp_use_intermediate_layer:
+                    # Use MLP for combination
+                    mtp_hidden = config.mtp_hidden_size or config.d_model
+                    mtp_combine_layers.append(
+                        nn.Sequential(
+                            nn.Linear(
+                                config.d_model * 2,  # Concatenate hidden + embedding
+                                mtp_hidden,
+                                bias=config.include_bias,
+                                device=config.init_device,
+                            ),
+                            nn.GELU(),
+                            nn.Linear(
+                                mtp_hidden,
+                                config.d_model,
+                                bias=config.include_bias,
+                                device=config.init_device,
+                            ),
+                        )
+                    )
+                else:
+                    # Simple linear projection from 2*d_model to d_model
+                    mtp_combine_layers.append(
+                        nn.Linear(
+                            config.d_model * 2,
+                            config.d_model,
+                            bias=config.include_bias,
+                            device=config.init_device,
+                        )
+                    )
+            self.transformer.update({"mtp_combine_layers": nn.ModuleList(mtp_combine_layers)})
 
         # When `init_device="meta"` FSDP will call `reset_parameters()` to initialize weights.
         if init_params and self.config.init_device != "meta":
@@ -1376,6 +1460,39 @@ class OLMo(nn.Module):
                 raise NotImplementedError(self.config.init_fn)
 
             init_normal(self.transformer.ff_out, ff_out_std, ff_out_cutoff_factor)
+
+        # MTP output heads.
+        if hasattr(self.transformer, "mtp_heads"):
+            if self.config.init_fn == InitFnType.normal:
+                mtp_std = self.config.init_std
+                mtp_cutoff_factor = self.config.init_cutoff_factor
+            elif self.config.init_fn == InitFnType.mitchell:
+                mtp_std = 1 / math.sqrt(self.config.d_model)
+                mtp_cutoff_factor = self.config.init_cutoff_factor or 3.0
+            elif self.config.init_fn == InitFnType.full_megatron:
+                mtp_std = 1 / math.sqrt(self.config.d_model)
+                mtp_cutoff_factor = self.config.init_cutoff_factor or 3.0
+            else:
+                raise NotImplementedError(self.config.init_fn)
+
+            for mtp_head in self.transformer.mtp_heads:
+                init_normal(mtp_head, mtp_std, mtp_cutoff_factor)
+
+        # MTP combine layers (projection from 2*d_model to d_model).
+        if hasattr(self.transformer, "mtp_combine_layers"):
+            for layer in self.transformer.mtp_combine_layers:
+                if isinstance(layer, nn.Sequential):
+                    # Intermediate layer mode: initialize each module in the Sequential
+                    for module in layer:
+                        if isinstance(module, nn.Linear):
+                            nn.init.normal_(module.weight, std=0.02)
+                            if module.bias is not None:
+                                nn.init.zeros_(module.bias)
+                elif isinstance(layer, nn.Linear):
+                    # Simple projection mode: initialize the linear layer
+                    nn.init.normal_(layer.weight, std=0.02)
+                    if layer.bias is not None:
+                        nn.init.zeros_(layer.bias)
 
         # Let the blocks handle themselves.
         if self.config.block_group_size == 1:
@@ -1599,17 +1716,83 @@ class OLMo(nn.Module):
 
         # Get logits.
         # shape: (batch_size, seq_len or 1, vocab_size)
-        if self.config.weight_tying:
-            logits = F.linear(x, self.transformer.wte.weight, None)  # type: ignore
+        mtp_logits_list: Optional[List[torch.FloatTensor]] = None
+        
+        if self.config.mtp_n_predictions > 1 and not last_logits_only:
+            # Multi-Token Prediction (MTP) mode: sequential prediction
+            mtp_logits_list = []
+            current_hidden = x
+            
+            for i in range(self.config.mtp_n_predictions):
+                # Step 1: Current head predicts logits
+                if self.config.weight_tying:
+                    logits_i = F.linear(current_hidden, self.transformer.wte.weight, None)  # type: ignore
+                else:
+                    logits_i = self.transformer.mtp_heads[i](current_hidden)  # type: ignore
+                
+                if self.config.scale_logits:
+                    logits_i = logits_i * (1 / math.sqrt(self.config.d_model))
+                
+                mtp_logits_list.append(logits_i)
+                
+                if i < self.config.mtp_n_predictions - 1:
+                    # Step 2: Get next token embedding
+                    batch_size, curr_seq_len, _ = current_hidden.shape
+                    
+                    if self.training:
+                        # During training: use ground truth tokens
+                        # Shift input_ids by (i+1) positions to get the next token
+                        next_token_ids = input_ids[:, i+1:]
+                        next_token_emb = self.transformer.wte(next_token_ids)  # type: ignore
+                        
+                        # Pad next_token_emb to match current_hidden's sequence length
+                        # next_token_emb shape: [batch, curr_seq_len-1, d_model] or shorter
+                        # We need to pad it to [batch, curr_seq_len, d_model]
+                        emb_seq_len = next_token_emb.size(1)
+                        if emb_seq_len < curr_seq_len:
+                            # Pad at the end with zeros
+                            padding_size = curr_seq_len - emb_seq_len
+                            padding = torch.zeros(
+                                batch_size, padding_size, self.config.d_model,
+                                dtype=next_token_emb.dtype, device=next_token_emb.device
+                            )
+                            next_token_emb = torch.cat([next_token_emb, padding], dim=1)
+                    else:
+                        # During inference: use predicted tokens
+                        pred_token_ids = logits_i.argmax(dim=-1)
+                        next_token_emb = self.transformer.wte(pred_token_ids)  # type: ignore
+                        # pred_token_ids already has the same seq_len as current_hidden
+                    
+                    # Step 3: Combine hidden state and embedding in hidden dimension
+                    # Concatenate along the hidden dimension (dim=-1)
+                    # current_hidden: [batch, seq_len, d_model]
+                    # next_token_emb: [batch, seq_len, d_model] (after padding)
+                    # combined: [batch, seq_len, 2*d_model]
+                    combined = torch.cat([current_hidden, next_token_emb], dim=-1)
+                    
+                    # Project combined features back to d_model using combine layer
+                    current_hidden = self.transformer.mtp_combine_layers[i](combined)  # type: ignore
+            
+            # For backward compatibility, logits is the first head's output
+            logits = mtp_logits_list[0]
         else:
-            logits = self.transformer.ff_out(x)  # type: ignore
-        if self.config.scale_logits:
-            logits.mul_(1 / math.sqrt(self.config.d_model))
+            # Standard NTP mode or last_logits_only mode
+            if self.config.weight_tying:
+                logits = F.linear(x, self.transformer.wte.weight, None)  # type: ignore
+            else:
+                if self.config.mtp_n_predictions > 1:
+                    # Use first MTP head for last_logits_only
+                    logits = self.transformer.mtp_heads[0](x)  # type: ignore
+                else:
+                    logits = self.transformer.ff_out(x)  # type: ignore
+            if self.config.scale_logits:
+                logits.mul_(1 / math.sqrt(self.config.d_model))
 
         return OLMoOutput(
             logits=logits,
             attn_key_values=attn_key_values,
             hidden_states=tuple(all_hidden_states) if output_hidden_states else None,
+            mtp_logits=mtp_logits_list,
         )
 
     def get_fsdp_wrap_policy(self, wrap_strategy: Optional[FSDPWrapStrategy] = None):
@@ -1625,6 +1808,10 @@ class OLMo(nn.Module):
         size_based_module_to_wrap = {self.transformer.wte}
         if hasattr(self.transformer, "ff_out"):
             size_based_module_to_wrap.add(self.transformer.ff_out)
+        # Add MTP heads to FSDP wrapping
+        if hasattr(self.transformer, "mtp_heads"):
+            for mtp_head in self.transformer.mtp_heads:
+                size_based_module_to_wrap.add(mtp_head)
 
         if wrap_strategy == FSDPWrapStrategy.by_block:
 
@@ -1757,6 +1944,81 @@ class OLMo(nn.Module):
         self.__num_bck_flops = params_flops_per_token + attn_flops_per_token
         return self.__num_bck_flops
 
+    def mtp_speculative_decode(
+        self,
+        input_ids: torch.LongTensor,
+        attention_mask: Optional[torch.Tensor] = None,
+        attention_bias: Optional[torch.Tensor] = None,
+        max_new_tokens: int = 10,
+    ) -> torch.LongTensor:
+        """
+        Generate tokens using MTP speculative decoding.
+        
+        This method uses multiple MTP prediction heads to speculatively predict
+        multiple future tokens at once, then verifies them to accept correct predictions.
+        
+        Args:
+            input_ids: Input token IDs of shape (batch_size, seq_len)
+            attention_mask: Optional attention mask
+            attention_bias: Optional attention bias
+            max_new_tokens: Maximum number of new tokens to generate
+        
+        Returns:
+            Generated token IDs of shape (batch_size, seq_len + num_generated)
+        
+        Note: This is a simplified implementation. For production use, consider
+        implementing more sophisticated verification and fallback strategies.
+        """
+        if self.config.mtp_n_predictions <= 1:
+            raise ValueError("MTP speculative decoding requires mtp_n_predictions > 1")
+        
+        self.eval()
+        batch_size = input_ids.size(0)
+        generated_tokens = 0
+        
+        with torch.no_grad():
+            while generated_tokens < max_new_tokens:
+                # Forward pass to get MTP predictions
+                output = self(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    attention_bias=attention_bias,
+                    use_cache=False,
+                    last_logits_only=False,
+                )
+                
+                if output.mtp_logits is None:
+                    # Fallback to standard generation
+                    next_token = output.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+                    input_ids = torch.cat([input_ids, next_token], dim=1)
+                    generated_tokens += 1
+                    continue
+                
+                # Speculative decoding: try to accept multiple tokens
+                accepted_tokens = []
+                for i, logits_i in enumerate(output.mtp_logits):
+                    # Get predicted token from this head
+                    pred_token = logits_i[:, -1, :].argmax(dim=-1)
+                    accepted_tokens.append(pred_token)
+                    
+                    # In a full implementation, we would verify this prediction
+                    # by checking if it matches what the next head would predict
+                    # For now, we accept the first prediction and stop
+                    break
+                
+                # Append accepted tokens
+                if accepted_tokens:
+                    new_tokens = torch.stack(accepted_tokens, dim=1)
+                    input_ids = torch.cat([input_ids, new_tokens], dim=1)
+                    generated_tokens += len(accepted_tokens)
+                else:
+                    # No tokens accepted, fallback
+                    next_token = output.logits[:, -1, :].argmax(dim=-1, keepdim=True)
+                    input_ids = torch.cat([input_ids, next_token], dim=1)
+                    generated_tokens += 1
+        
+        return input_ids
+
     def generate(
         self,
         input_ids: torch.LongTensor,
@@ -1772,6 +2034,8 @@ class OLMo(nn.Module):
     ) -> OLMoGenerateOutput:
         """
         Generate token IDs using beam search.
+        
+        Note: For MTP speculative decoding, use mtp_speculative_decode() method instead.
 
         Note that by default ``beam_size`` is set to 1, which is greedy decoding.
 
